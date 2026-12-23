@@ -20,6 +20,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <exception>
 #include <filesystem>
 #include <fstream>
@@ -30,6 +31,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -47,6 +49,8 @@ struct Options {
     std::optional<int> reference;
     bool no_normalize = false;
     bool native = false;  // write aligned frames in the input's format and sample type
+    double prominence_boost = 0;  // 0: leave the region beyond the limb alone
+    double disk_stretch = 0;      // 0: no tone curve on the disk
 };
 
 static const char* usage_text =
@@ -75,6 +79,13 @@ static const char* usage_text =
     "      --reference N    Frame (0-based, in sorted order) whose orientation the others are\n"
     "                       rotated to; defaults to the middle frame\n"
     "      --no-normalize   Don't equalise disk brightness between GIF frames\n"
+    "      --prominence-boost [F]  Brighten prominences and spicules beyond the limb by the\n"
+    "                       fraction F above the sky background (default F: 0.2, i.e. 20%)\n"
+    "      --disk-stretch [F]  Darken filaments and other dark disk features with a tone curve:\n"
+    "                       below a knee k set by the disk's texture (about 0.9 of the local\n"
+    "                       background), a pixel at fraction r becomes k(r/k)^(1+F); the\n"
+    "                       texture, bright features and prominences are left alone\n"
+    "                       (default F: 1.0)\n"
     "      --native         Write the aligned frames in each input's own format and sample type\n"
     "                       instead of 8/16-bit PNG.  FITS keeps its header; 32-bit data isn't\n"
     "                       cut to 16 bits (processing is in 32-bit float throughout)\n"
@@ -82,10 +93,6 @@ static const char* usage_text =
 
 static Options parse_args(int argc, char** argv) {
     Options o;
-    auto value = [&](int& i) -> std::string {
-        if (i + 1 >= argc) throw std::runtime_error(std::string(argv[i]) + " needs a value");
-        return argv[++i];
-    };
     auto number = [](const std::string& flag, const std::string& v, auto parse) {
         try {
             size_t used = 0;
@@ -98,8 +105,24 @@ static Options parse_args(int argc, char** argv) {
     };
     auto to_int = [](const std::string& s, size_t* used) { return std::stoi(s, used); };
     auto to_double = [](const std::string& s, size_t* used) { return std::stod(s, used); };
+    auto is_number = [](const char* s) {
+        char* end = nullptr;
+        std::strtod(s, &end);
+        return end != s && *end == 0;
+    };
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
+        // --option=value is accepted for any option taking a value.
+        std::optional<std::string> inline_value;
+        if (size_t eq = a.find('='); a.rfind("--", 0) == 0 && eq != std::string::npos) {
+            inline_value = a.substr(eq + 1);
+            a.resize(eq);
+        }
+        auto value = [&](int& i) -> std::string {
+            if (inline_value) return *std::exchange(inline_value, std::nullopt);
+            if (i + 1 >= argc) throw std::runtime_error(std::string(argv[i]) + " needs a value");
+            return argv[++i];
+        };
         if (a == "-h" || a == "--help") {
             std::fputs(usage_text, stdout);
             std::exit(0);
@@ -127,11 +150,21 @@ static Options parse_args(int argc, char** argv) {
             o.no_normalize = true;
         } else if (a == "--native") {
             o.native = true;
+        } else if (a == "--prominence-boost") {
+            // The fraction is optional: take the next argument only if it is a number.
+            std::string v = inline_value || (i + 1 < argc && is_number(argv[i + 1])) ? value(i) : "0.2";
+            o.prominence_boost = number(a, v, to_double);
+            if (!(o.prominence_boost > 0)) throw std::runtime_error("--prominence-boost must be positive");
+        } else if (a == "--disk-stretch") {
+            std::string v = inline_value || (i + 1 < argc && is_number(argv[i + 1])) ? value(i) : "1.0";
+            o.disk_stretch = number(a, v, to_double);
+            if (!(o.disk_stretch > 0)) throw std::runtime_error("--disk-stretch must be positive");
         } else if (a.size() > 1 && a[0] == '-') {
             throw std::runtime_error("unknown option " + a + "\n\n" + usage_text);
         } else {
             o.inputs.emplace_back(a);
         }
+        if (inline_value) throw std::runtime_error(a + " doesn't take a value");
     }
     if (o.inputs.empty()) throw std::runtime_error(std::string("no inputs given\n\n") + usage_text);
     if (o.delay < 0) throw std::runtime_error("--delay must not be negative");
@@ -320,7 +353,7 @@ static const char* png_write_rows(FILE* f, int w, int h, int bits, std::vector<p
 
 struct File {
     FILE* f;
-    File(const fs::path& p, const char* mode) : f(std::fopen(p.c_str(), mode)) {
+    File(const fs::path& p, const char* mode) : f(std::fopen(p.string().c_str(), mode)) {
         if (!f) throw std::runtime_error(p.string() + ": cannot open");
     }
     ~File() { std::fclose(f); }
@@ -361,7 +394,7 @@ constexpr uint32_t TIFF_TEXT_TAGS[] = {TIFFTAG_IMAGEDESCRIPTION, TIFFTAG_DATETIM
 
 static Loaded load_tiff(const fs::path& p) {
     TIFFSetWarningHandler(nullptr);
-    TIFF* t = TIFFOpen(p.c_str(), "r");
+    TIFF* t = TIFFOpen(p.string().c_str(), "r");
     if (!t) throw std::runtime_error(p.string() + ": cannot read TIFF");
     TiffCloser closer{t};
     uint32_t w = 0, h = 0;
@@ -443,7 +476,7 @@ static Loaded load_fits(const fs::path& p) {
     Fits in;
     int st = 0, bitpix = 0, equiv = 0, naxis = 0;
     long naxes[3] = {1, 1, 1};
-    fits_open_image(&in.f, p.c_str(), READONLY, &st);  // first HDU holding an image
+    fits_open_image(&in.f, p.string().c_str(), READONLY, &st);  // first HDU holding an image
     fits_get_img_param(in.f, 3, &bitpix, &naxis, naxes, &st);
     fits_get_img_equivtype(in.f, &equiv, &st);
     fits_check(st, p);
@@ -534,7 +567,7 @@ static double file_value(const Source& s, float v) {
 
 /// Grayscale TIFF with the input's sample type, deflate-compressed.
 static void save_tiff(const fs::path& p, int w, int h, const std::vector<float>& d, const Source& s) {
-    TIFF* t = TIFFOpen(p.c_str(), "w");
+    TIFF* t = TIFFOpen(p.string().c_str(), "w");
     if (!t) throw std::runtime_error(p.string() + ": cannot create");
     TiffCloser closer{t};
     TIFFSetField(t, TIFFTAG_IMAGEWIDTH, uint32_t(w));
@@ -579,7 +612,7 @@ static void save_fits(const fs::path& p, const fs::path& from, int w, int h, con
     Fits in, out;
     int st = 0;
     long naxes[2] = {w, h};
-    fits_open_image(&in.f, from.c_str(), READONLY, &st);
+    fits_open_image(&in.f, from.string().c_str(), READONLY, &st);
     fits_create_file(&out.f, ("!" + p.string()).c_str(), &st);  // '!' replaces an existing file
     fits_copy_header(in.f, out.f, &st);
     fits_resize_img(out.f, s.fits_bitpix, 2, naxes, &st);
@@ -1170,6 +1203,123 @@ static Illumination fit_illumination(const Img& img, const Limb& l, int degree) 
     return m;
 }
 
+/// The limb's brightness profile: the median over all directions (so
+/// prominences and filaments don't count) in 1-pixel bins of distance from
+/// the fitted limb, from `in` pixels inside it to `out` beyond, forced to
+/// fall outward.  Also the sky level, from well clear of the limb.
+struct LimbProfile {
+    const Limb& l;
+    int in, out = 60;
+    double inner2;  // squared radius inside which pixels are deeper than the profile
+    float sky = 0;
+    std::vector<double> level;
+
+    LimbProfile(const Img& img, const Limb& limb, int in_px) : l(limb), in(in_px) {
+        double inner = l.minor() - in - 1;
+        inner2 = inner * inner;
+        std::vector<float> s;
+        for (double margin : {0.1, 0.03}) {  // nearer in if the frame is tight
+            for (int y = 0; y < img.h; y += 2)
+                for (int x = 0; x < img.w; x += 2)
+                    if (!deep(x, y) && beyond(x, y) > margin * l.r) s.push_back(img.at(x, y));
+            if (s.size() >= 1000) break;
+            s.clear();
+        }
+        if (!s.empty()) sky = median(std::move(s));
+        std::vector<std::vector<float>> bins(in + out);
+        for (int y = 0; y < img.h; ++y)
+            for (int x = 0; x < img.w; ++x)
+                if (!deep(x, y)) {
+                    int b = int(std::floor(beyond(x, y))) + in;
+                    if (b >= 0 && b < in + out) bins[b].push_back(img.at(x, y));
+                }
+        double prev = std::numeric_limits<double>::infinity();
+        for (auto& bin : bins) level.push_back(prev = std::min(prev, bin.empty() ? prev : median(std::move(bin))));
+    }
+
+    /// Distance outside the limb, pixels.
+    double beyond(int x, int y) const {
+        double dx = x - l.cx, dy = y - l.cy;
+        return std::hypot(dx, dy) - l.radius(std::atan2(dy, dx));
+    }
+    bool deep(int x, int y) const { return (x - l.cx) * (x - l.cx) + (y - l.cy) * (y - l.cy) < inner2; }
+    bool usable() const { return std::isfinite(level[0]) && level[0] > sky; }
+
+    /// Profile level at distance d, interpolated between bin centres and held
+    /// constant past either end.
+    double at(double d) const {
+        double t = std::clamp(d + in - 0.5, 0.0, double(in + out - 1));
+        int b = std::min(int(t), in + out - 2);
+        return level[b] + (t - b) * (level[b + 1] - level[b]);
+    }
+    /// How far the profile has fallen from the disk level towards the sky: 0..1.
+    double sky_like(double d) const { return std::clamp(1 - (at(d) - sky) / (level[0] - sky), 0.0, 1.0); }
+};
+
+/// Brighten everything beyond the limb (prominences, spicules) by `gain`
+/// relative to the sky background: v -> sky + (v - sky) * (1 + gain * w).
+/// The weight w follows the limb's profile: 0 on the disk, rising through the
+/// seeing-blurred edge, 1 in the sky.  A prominence crossing the edge then
+/// gets no seam where the boost starts, and the disk gets no bright rim.
+static void boost_prominences(Img& img, const Limb& l, double gain) {
+    LimbProfile prof(img, l, std::max(12, int(l.r / 60)));
+    if (!prof.usable()) return;  // no edge to speak of
+    for (int y = 0; y < img.h; ++y)
+        for (int x = 0; x < img.w; ++x) {
+            if (prof.deep(x, y)) continue;
+            float& v = img.d[size_t(y) * img.w + x];
+            v = prof.sky + (v - prof.sky) * float(1 + gain * prof.sky_like(prof.beyond(x, y)));
+        }
+}
+
+/// Deepen the disk's dark features (filaments) with a tone curve on each
+/// pixel's ratio r to its local background.  Below a knee k two standard
+/// deviations of the disk's texture under the background, r -> k (r/k)^(1+s):
+/// at strength s = 1 and k = 0.9, a filament at 0.6 goes to 0.4.  The
+/// texture's normal scatter, plage and other bright features are left alone,
+/// so nothing clips.  The
+/// background is the illumination model times the disk's median, carried
+/// through the limb darkening by the limb's median profile, so an uneven disk
+/// doesn't decide what counts as dark.  The effect fades out
+/// before the limb's steep edge, where a fraction of a pixel's error in the
+/// limb fit would read as a dark feature; prominences are untouched.
+static void stretch_disk(Img& img, const Limb& l, const Illumination& illum, bool flattened, double strength) {
+    Img norm = img;
+    if (!flattened)
+        for (int y = 0; y < img.h; ++y)
+            for (int x = 0; x < img.w; ++x) norm.d[size_t(y) * img.w + x] /= float(illum.at(x, y));
+    // The profile starts at 0.95 R, where the illumination model stops
+    // following the disk, and carries the background on through the limb
+    // darkening from there; further in, the background is the disk's median.
+    LimbProfile prof(norm, l, std::max(12, int(0.05 * l.r)));
+    if (!prof.usable()) return;
+    std::vector<float> inside;
+    for (int y = 0; y < img.h; y += 4)
+        for (int x = 0; x < img.w; x += 4)
+            if (prof.deep(x, y)) inside.push_back(norm.at(x, y));
+    if (inside.empty()) return;
+    const float mid = median(inside);
+    const double scale = mid / prof.level[0];
+    // Knee two standard deviations (from the MAD) below the background.
+    for (float& v : inside) v = std::abs(v / mid - 1);
+    const double knee = std::clamp(1 - 2 * 1.4826 * median(std::move(inside)), 0.5, 1.0);
+    // Fade out over the 10 pixels before the profile has dropped 25%, short of
+    // the steep edge: there 0.6 px of limb-fit error moves the ratio ~2%,
+    // well inside the knee.
+    double fade_end = -prof.in;
+    while (fade_end < prof.out && prof.sky_like(fade_end + 1) < 0.25) ++fade_end;
+    const double fade_start = fade_end - 10;
+    for (int y = 0; y < img.h; ++y)
+        for (int x = 0; x < img.w; ++x) {
+            double d = prof.deep(x, y) ? -prof.in : prof.beyond(x, y);
+            if (d >= fade_end) continue;
+            double r = norm.at(x, y) / (scale * prof.at(d));
+            if (!(r < knee) || !(r > 0)) continue;
+            double t = std::clamp((fade_end - d) / (fade_end - fade_start), 0.0, 1.0);
+            img.d[size_t(y) * img.w + x] *= float(std::pow(r / knee, strength * t * t * (3 - 2 * t)));
+        }
+}
+
 /// Fraction of the disk's pixels at the top of the range (clipped).
 static double saturated_fraction(const Img& img, const Limb& c, float clip) {
     size_t n = 0, sat = 0;
@@ -1427,7 +1577,9 @@ static int run(const Options& o) {
         frames[i] = Frame{files[i], l.img.w, l.img.h, fit.l, fit.rms, fit.npts, disk_median(l.img, fit.l)};
         frames[i].saturated = saturated_fraction(l.img, fit.l, l.src.clip);
         frames[i].src = std::move(l.src);
-        if (o.flatten_degree > 0) frames[i].illum = fit_illumination(l.img, fit.l, o.flatten_degree);
+        // --disk-stretch needs the illumination model even without --flatten.
+        if (o.flatten_degree > 0 || o.disk_stretch > 0)
+            frames[i].illum = fit_illumination(l.img, fit.l, o.flatten_degree > 0 ? o.flatten_degree : 6);
     });
 
     // Field rotation relative to the reference frame.
@@ -1499,7 +1651,7 @@ static int run(const Options& o) {
             std::fprintf(stderr,
                          "note: %s has %s samples, but aligned frames are written as 16-bit PNG;\n"
                          "      --native writes them in each input's own format and depth instead\n",
-                         deep->path.filename().c_str(), deep->src.describe());
+                         deep->path.filename().string().c_str(), deep->src.describe());
     }
 
     auto [hw, hh] = common_crop(frames, !o.no_refraction);
@@ -1519,9 +1671,11 @@ static int run(const Options& o) {
     parallel_for(frames.size(), [&](size_t i) {
         const Frame& f = frames[i];
         Loaded l = load(f.path);
-        if (f.illum.degree > 0)
+        if (o.flatten_degree > 0)
             for (int y = 0; y < l.img.h; ++y)
                 for (int x = 0; x < l.img.w; ++x) l.img.d[size_t(y) * l.img.w + x] /= float(f.illum.at(x, y));
+        if (o.disk_stretch > 0) stretch_disk(l.img, f.disk, f.illum, o.flatten_degree > 0, o.disk_stretch);
+        if (o.prominence_boost > 0) boost_prominences(l.img, f.disk, o.prominence_boost);
         Mapping map(f.disk, f.rot, !o.no_refraction);
         std::vector<float> out(size_t(ow) * oh);
         for (int oy = 0; oy < oh; ++oy) {
@@ -1543,12 +1697,12 @@ static int run(const Options& o) {
     });
 
     if (nframes == 1) {
-        std::printf("wrote 1 aligned frame (no GIF for a single frame) to %s\n", out_dir.c_str());
+        std::printf("wrote 1 aligned frame (no GIF for a single frame) to %s\n", out_dir.string().c_str());
         return 0;
     }
     fs::path gif_path = out_dir / o.gif;
     write_gif(gif_path, gw, gh, (o.delay + 5) / 10, gif_frames);
-    std::printf("wrote %d aligned frames and %s\n", nframes, gif_path.c_str());
+    std::printf("wrote %d aligned frames and %s\n", nframes, gif_path.string().c_str());
     return 0;
 }
 

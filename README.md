@@ -31,6 +31,19 @@ atmospheric refraction is corrected.*
   variations such as an etalon sweet spot or flat-field residue are
   modelled and divided out, while filaments, plage and other small
   features are left alone.
+- **Prominence boost** (`--prominence-boost [F]`). Brightens everything
+  beyond the limb by a fraction F (default 0.2, i.e. 20%) above the sky
+  background, from large prominences down to fine spicules. The boost
+  fades in following the limb's own brightness profile, so a prominence
+  meets the disk without a seam and the disk is left alone.
+- **Filament darkening** (`--disk-stretch [F]`). Photospheric bleed-through
+  can leave filaments too bright. This applies a tone curve to the disk
+  only. Below a knee, set from the disk's own texture (about 0.9 of the
+  local background), a pixel at fraction r of its background becomes
+  k·(r/k)^(1+F). The default is F = 1.0, and F = 2 is dramatic.
+  - Normal texture, plage and prominences are left alone.
+  - Each pixel is judged against its local background, so an unevenly lit
+    disk still works without `--flatten`.
 - **Single images work too.** Refraction correction and flattening can be
   applied to one frame. No GIF is made in that case.
 - **Formats.**
@@ -42,15 +55,47 @@ atmospheric refraction is corrected.*
 
 ## Building
 
-heliostat is a single C++20 file. It needs libpng, libtiff and cfitsio.
+heliostat is a single C++20 file. It needs a C++20 compiler (GCC 11 or
+Clang 14 or newer), pkg-config, and the development files for libpng,
+libtiff and cfitsio.
 
-| Distribution | Packages |
+**1. Install the dependencies.**
+
+| Platform | Command |
 |---|---|
-| Gentoo | `media-libs/libpng media-libs/tiff sci-libs/cfitsio` |
-| Debian/Ubuntu | `libpng-dev libtiff-dev libcfitsio-dev pkg-config` |
+| Debian/Ubuntu/Raspberry Pi OS | `sudo apt install build-essential pkg-config libpng-dev libtiff-dev libcfitsio-dev` |
+| Fedora | `sudo dnf install gcc-c++ make pkgconf libpng-devel libtiff-devel cfitsio-devel` |
+| Arch | `sudo pacman -S base-devel libpng libtiff cfitsio` |
+| Gentoo | `emerge media-libs/libpng media-libs/tiff sci-libs/cfitsio` |
+| macOS (Homebrew) | `xcode-select --install`, then `brew install pkg-config libpng libtiff cfitsio` |
+| Windows (MSYS2 UCRT64 shell) | `pacman -S make mingw-w64-ucrt-x86_64-{gcc,pkgconf,libpng,libtiff,cfitsio}` |
+
+**2. Build.**
 
 ```sh
+git clone https://github.com/zenmetsu/heliostat.git
+cd heliostat
 make
+./heliostat --help
+```
+
+If a library is missing, `make` names it instead of failing halfway
+through the compile.
+
+**3. Install (optional).**
+
+```sh
+sudo make install              # to /usr/local/bin
+make PREFIX=~/.local install   # or just for you, without sudo
+```
+
+**CMake** works too, if you prefer it or want an IDE project. With vcpkg it
+should also build with MSVC, though that is untested:
+
+```sh
+cmake -B build
+cmake --build build
+cmake --install build          # optional
 ```
 
 ## Usage
@@ -69,12 +114,20 @@ heliostat captures/
 # Even out the disk's illumination, and slow the GIF down
 heliostat --flatten --delay 200 captures/
 
+# Brighten prominences and spicules by 50%
+heliostat --prominence-boost 0.5 captures/
+
+# Darken filaments strongly and boost prominences
+heliostat --flatten --disk-stretch 2 --prominence-boost captures/
+
 # Keep 32-bit stacked TIFF/FITS data at full depth
 heliostat --native stacked/
 
 # Correct a single image
 heliostat --flatten light-1.png
 ```
+
+Options that take a value also accept `--option=value`.
 
 | Option | Description |
 |---|---|
@@ -88,6 +141,8 @@ heliostat --flatten light-1.png
 | `--flatten-degree N` | Polynomial degree of the brightness model, 1–8 (default 6) |
 | `--reference N` | Frame whose orientation the others are rotated to (default: middle frame) |
 | `--no-normalize` | Don't equalise disk brightness between GIF frames |
+| `--prominence-boost [F]` | Brighten features beyond the limb by F above the sky (default 0.2) |
+| `--disk-stretch [F]` | Darken filaments with a tone curve on the disk below a texture-based knee (default 1.0) |
 | `--native` | Write aligned frames in each input's format and sample type instead of PNG |
 
 ## Output
@@ -115,6 +170,13 @@ is clipped at full scale, and frames whose radius disagrees with the rest
   optics or camera. Over a sequence, the refraction part changes as the
   Sun's altitude changes, and a fixed instrumental part doesn't.
 - `--flatten` can't restore detail where the data is clipped.
+- `--disk-stretch` fades out about 10 px inside the limb, before the edge
+  gets steep enough for small limb-fit errors to look like dark features.
+  Filaments right at the limb are therefore left as they are.
+- `--prominence-boost` also brightens the seeing-blurred outer edge of the
+  disk a little. At large gains (around 1.0) the limb appears about a pixel
+  sharper and further out. Limb measurements are made before the boost, so
+  they aren't affected.
 - Float data is assumed to be on a 0–1 scale (Siril) or a 0–65535 scale
   (DSS and others). Any other range is scaled by the frame's maximum.
 - Not supported: tiled TIFF, compressed `.fz` FITS, and 64-bit integer
